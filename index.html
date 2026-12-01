@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Climate Normals Explorer · 1991–2020</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <h1>Climate Normals Explorer</h1>
+        <p id="station-summary">Loading station…</p>
+      </div>
+
+      <div class="controls">
+        <div class="control-group station-group">
+          <label for="station-search">Station</label>
+          <div class="combobox">
+            <input
+              id="station-search"
+              type="text"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-expanded="false"
+              aria-haspopup="listbox"
+              aria-controls="station-listbox"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Search station name or ID…"
+              disabled
+            />
+            <ul id="station-listbox" class="station-list" role="listbox" aria-label="Stations" hidden></ul>
+          </div>
+        </div>
+
+        <div class="control-group variable-group">
+          <label for="variable">Variable</label>
+          <select id="variable" disabled></select>
+        </div>
+
+        <button id="reset-zoom" type="button" disabled>Reset zoom</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="chart-card">
+        <div class="chart-head">
+          <div>
+            <h2 id="chart-title">Loading…</h2>
+            <p id="chart-subtitle"></p>
+          </div>
+          <span id="data-status" class="badge" hidden></span>
+        </div>
+
+        <div class="chart-wrap">
+          <canvas id="chart" role="img" aria-label="Daily climate normal line chart"></canvas>
+          <div id="empty-state" class="empty-state" hidden></div>
+        </div>
+
+        <p class="hint">
+          Drag to zoom horizontally · Scroll to zoom · Shift-drag to pan · Double-click to reset
+        </p>
+      </section>
+    </main>
+
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/dist/chartjs-plugin-zoom.min.js" defer></script>
+    <script src="app.js" defer></script>
+  </body>
+</html>

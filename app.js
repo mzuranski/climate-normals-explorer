@@ -1,0 +1,757 @@
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const CATEGORY_ORDER = ["Temperature", "Degree days", "Precipitation", "Snowfall", "Snow depth", "Other"];
+const DEFAULT_VARIABLE = "DLY-TAVG-NORMAL";
+
+const DEFAULT_STATION_ID = "USW00013743";
+const STATION_LIST_FILE = "metadata/normals-stations.json";
+const REMOTE_BASE = "https://www.ncei.noaa.gov/data/normals-daily/1991-2020/access/";
+const LOAD_TIMEOUT_MS = 30000;
+const MAX_STATION_RESULTS = 50;
+
+const els = {
+  stationInput: document.getElementById("station-search"),
+  stationList: document.getElementById("station-listbox"),
+  stationSummary: document.getElementById("station-summary"),
+  select: document.getElementById("variable"),
+  reset: document.getElementById("reset-zoom"),
+  canvas: document.getElementById("chart"),
+  title: document.getElementById("chart-title"),
+  subtitle: document.getElementById("chart-subtitle"),
+  badge: document.getElementById("data-status"),
+  overlay: document.getElementById("empty-state"),
+};
+
+let chart = null;
+let variableTypes = [];
+let variables = [];
+let currentVariable = null;
+let labels = [];
+let monthStarts = [];
+let monthIndexes = [];
+
+let stations = [];
+let stationResults = [];
+let stationActiveIndex = -1;
+let stationQuery = "";
+
+let selectedStation = null;
+let activeStationId = null;
+let stationCache = new Map();
+let loadToken = 0;
+let loadController = null;
+
+class StationLoadError extends Error {}
+
+init();
+
+async function init() {
+  showOverlay("Loading available stations…");
+
+  try {
+    const [entries, vars] = await Promise.all([
+      fetchJson(STATION_LIST_FILE),
+      fetchJson("metadata/vars.json"),
+    ]);
+
+    variableTypes = vars.dataTypes;
+    stations = normalizeStations(entries);
+
+    const station = stations.find((item) => item.id === DEFAULT_STATION_ID);
+    if (!station) {
+      throw new Error(`The default station (${DEFAULT_STATION_ID}) is missing from the station list.`);
+    }
+
+    selectedStation = station;
+    setStationInput(station);
+    updateStationSummary(station);
+
+    createChart();
+    wireUi();
+    els.stationInput.disabled = false;
+
+    await loadStation(station);
+  } catch (error) {
+    console.error(error);
+    showOverlay(
+      `Could not load the climate data. ${error.message} Run this folder from a local web server (for example: python3 -m http.server) and reload.`,
+      true
+    );
+  }
+}
+
+function wireUi() {
+  els.select.addEventListener("change", () => selectVariable(els.select.value));
+  els.reset.addEventListener("click", () => chart.resetZoom());
+  els.canvas.addEventListener("dblclick", () => chart.resetZoom());
+  wireStationPicker();
+}
+
+async function fetchJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Failed to fetch ${url} (${response.status}).`);
+  return response.json();
+}
+
+/** Minimal RFC 4180 parser: handles quoted fields (station names may contain commas). */
+function parseCsv(text) {
+  const records = [];
+  let row = [];
+  let field = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+
+    if (inQuotes) {
+      if (char === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += char;
+      }
+    } else if (char === '"') {
+      inQuotes = true;
+    } else if (char === ",") {
+      row.push(field);
+      field = "";
+    } else if (char === "\n") {
+      row.push(field);
+      records.push(row);
+      row = [];
+      field = "";
+    } else if (char !== "\r") {
+      field += char;
+    }
+  }
+
+  if (field !== "" || row.length > 0) {
+    row.push(field);
+    records.push(row);
+  }
+
+  if (records.length === 0) return { header: [], rows: [] };
+
+  const header = records[0].map((name) => name.trim());
+  const rows = records
+    .slice(1)
+    .filter((cells) => cells.some((cell) => cell.trim() !== ""))
+    .map((cells) => {
+      const record = {};
+      header.forEach((name, index) => {
+        record[name] = (cells[index] ?? "").trim();
+      });
+      return record;
+    });
+
+  return { header, rows };
+}
+
+function buildStationData(parsed) {
+  const rows = parsed.rows.filter((row) => /^\d{2}-\d{2}$/.test(row.DATE));
+  if (rows.length === 0) return null;
+
+  return {
+    labels: rows.map((row) => formatDate(row.DATE)),
+    monthStarts: rows.map((row) => Number(row.DATE.slice(3, 5)) === 1),
+    monthIndexes: rows.map((row) => Number(row.DATE.slice(0, 2)) - 1),
+    variables: buildVariables(variableTypes, rows, parsed.header),
+  };
+}
+
+function buildVariables(types, rows, header) {
+  const columns = new Set(header);
+
+  return types.map((type) => {
+    const hasColumn = columns.has(type.id);
+    const values = hasColumn ? rows.map((row) => parseNumber(row[type.id])) : null;
+    const missingCount = hasColumn ? values.filter((value) => value === null).length : rows.length;
+
+    return {
+      id: type.id,
+      name: type.name,
+      units: type.units,
+      unit: unitLabel(type.units),
+      precision: Number.isInteger(type.standardOutputPrecision) ? type.standardOutputPrecision : 1,
+      category: categoryFor(type.id),
+      values,
+      hasData: hasColumn && values.some((value) => value !== null),
+      missingCount,
+      total: rows.length,
+    };
+  });
+}
+
+function parseNumber(raw) {
+  if (raw == null || raw === "") return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return null;
+  // -9999 (and its decimal forms) marks unavailable data.
+  return value <= -9999 ? null : value;
+}
+
+function categoryFor(id) {
+  if (/-(TAVG|TMAX|TMIN|DUTR)-/.test(id)) return "Temperature";
+  if (/-(HTDD|CLDD|GRDD)-/.test(id)) return "Degree days";
+  if (id.includes("PRCP")) return "Precipitation";
+  if (id.includes("SNWD")) return "Snow depth";
+  if (id.includes("SNOW")) return "Snowfall";
+  return "Other";
+}
+
+function unitLabel(units) {
+  if (units.startsWith("fahrenheit@")) return "°F·day";
+  if (units === "fahrenheit") return "°F";
+  if (units === "inches") return "in";
+  if (units === "percent") return "%";
+  return units;
+}
+
+function formatDate(date) {
+  const month = Number(date.slice(0, 2));
+  const day = Number(date.slice(3, 5));
+  return `${MONTHS[month - 1]} ${day}`;
+}
+
+// ---------------------------------------------------------------------------
+// Station metadata and searchable picker
+// ---------------------------------------------------------------------------
+
+function normalizeStations(entries) {
+  return entries.map((entry) => {
+    const name = entry.name || entry.id;
+    const country = entry.country || "";
+    const lat = entry.lat == null || entry.lat === "" ? null : Number(entry.lat);
+    const lon = entry.lon == null || entry.lon === "" ? null : Number(entry.lon);
+    const elev = entry.elev == null || entry.elev === "" ? null : Number(entry.elev);
+
+    return {
+      id: entry.id,
+      name,
+      lat: Number.isFinite(lat) ? lat : null,
+      lon: Number.isFinite(lon) ? lon : null,
+      elev: Number.isFinite(elev) ? elev : null,
+      country,
+      idLower: entry.id.toLowerCase(),
+      nameLower: name.toLowerCase(),
+      searchText: `${name} ${entry.id} ${country}`.toLowerCase(),
+    };
+  });
+}
+
+function wireStationPicker() {
+  els.stationInput.addEventListener("focus", () => {
+    els.stationInput.select();
+    stationQuery = "";
+    openStationList();
+  });
+
+  // Reopen after Escape or a completed selection while the input is still focused.
+  els.stationInput.addEventListener("click", () => {
+    if (!els.stationList.hidden) return;
+    stationQuery = "";
+    openStationList();
+  });
+
+  els.stationInput.addEventListener("input", () => {
+    stationQuery = els.stationInput.value;
+    openStationList();
+  });
+
+  els.stationInput.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (els.stationList.hidden) openStationList();
+      else setActiveStation(stationActiveIndex + 1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveStation(stationActiveIndex - 1);
+    } else if (event.key === "Enter") {
+      if (!els.stationList.hidden && stationActiveIndex >= 0) {
+        event.preventDefault();
+        const station = stationResults[stationActiveIndex];
+        if (station) chooseStation(station);
+      }
+    } else if (event.key === "Escape") {
+      closeStationList();
+      setStationInput(selectedStation);
+    }
+  });
+
+  els.stationInput.addEventListener("blur", () => {
+    if (!els.stationList.hidden) {
+      closeStationList();
+      setStationInput(selectedStation);
+    }
+  });
+
+  // Keep focus on the input while clicking a result.
+  els.stationList.addEventListener("mousedown", (event) => event.preventDefault());
+
+  els.stationList.addEventListener("click", (event) => {
+    const option = event.target.closest(".station-option");
+    if (!option) return;
+    const station = stationResults[Number(option.dataset.index)];
+    if (station) chooseStation(station);
+  });
+}
+
+function openStationList() {
+  els.stationList.hidden = false;
+  els.stationInput.setAttribute("aria-expanded", "true");
+  renderStationList();
+}
+
+function closeStationList() {
+  els.stationList.hidden = true;
+  els.stationInput.setAttribute("aria-expanded", "false");
+  els.stationInput.removeAttribute("aria-activedescendant");
+  stationActiveIndex = -1;
+}
+
+function renderStationList() {
+  if (els.stationList.hidden) return;
+
+  const query = stationQuery.trim();
+  if (!query) {
+    renderStationMessage(
+      `Search ${stations.length.toLocaleString()} stations that have 1991–2020 daily normals.`
+    );
+    return;
+  }
+
+  stationResults = searchStations(query);
+  stationActiveIndex = -1;
+  els.stationInput.removeAttribute("aria-activedescendant");
+
+  if (stationResults.length === 0) {
+    renderStationMessage(`No stations match “${query}”.`);
+    return;
+  }
+
+  els.stationList.innerHTML = "";
+  const fragment = document.createDocumentFragment();
+
+  stationResults.forEach((station, index) => {
+    const option = document.createElement("li");
+    option.id = `station-option-${index}`;
+    option.className = "station-option";
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", "false");
+    option.dataset.index = String(index);
+
+    const name = document.createElement("span");
+    name.className = "station-name";
+    name.textContent = station.name;
+
+    const meta = document.createElement("span");
+    meta.className = "station-meta";
+    meta.textContent = stationMeta(station);
+
+    option.append(name, meta);
+    fragment.append(option);
+  });
+
+  els.stationList.append(fragment);
+  setActiveStation(0);
+}
+
+function renderStationMessage(message) {
+  stationResults = [];
+  stationActiveIndex = -1;
+  els.stationInput.removeAttribute("aria-activedescendant");
+  els.stationList.innerHTML = "";
+
+  const item = document.createElement("li");
+  item.className = "station-empty";
+  item.setAttribute("role", "presentation");
+  item.textContent = message;
+  els.stationList.append(item);
+}
+
+function searchStations(query) {
+  const normalized = query.toLowerCase();
+  const terms = normalized.split(/\s+/).filter(Boolean);
+  const bucketsByScore = new Map();
+
+  for (const station of stations) {
+    let matchesAllTerms = true;
+    for (const term of terms) {
+      if (!station.searchText.includes(term)) {
+        matchesAllTerms = false;
+        break;
+      }
+    }
+    if (!matchesAllTerms) continue;
+
+    let score = 10;
+    if (station.idLower === normalized) score = 100;
+    else if (station.nameLower.startsWith(normalized)) score = 80;
+    else if (station.idLower.startsWith(normalized)) score = 70;
+    else if (station.nameLower.includes(normalized)) score = 50;
+    else if (station.country.toLowerCase() === normalized) score = 40;
+
+    // Keep at most a page of candidates per score; avoids sorting every match
+    // for broad queries such as "us" or "a".
+    const bucket = bucketsByScore.get(score);
+    if (!bucket) {
+      bucketsByScore.set(score, [station]);
+    } else if (bucket.length < MAX_STATION_RESULTS) {
+      bucket.push(station);
+    }
+  }
+
+  const results = [];
+  const scores = [...bucketsByScore.keys()].sort((a, b) => b - a);
+
+  for (const score of scores) {
+    const bucket = bucketsByScore.get(score).sort((a, b) => a.name.localeCompare(b.name));
+    for (const station of bucket) {
+      results.push(station);
+      if (results.length === MAX_STATION_RESULTS) return results;
+    }
+  }
+
+  return results;
+}
+
+function setActiveStation(index) {
+  const options = els.stationList.querySelectorAll(".station-option");
+  if (options.length === 0) return;
+
+  const clamped = Math.max(0, Math.min(index, options.length - 1));
+  options.forEach((option, optionIndex) => {
+    const active = optionIndex === clamped;
+    option.classList.toggle("is-active", active);
+    option.setAttribute("aria-selected", active ? "true" : "false");
+  });
+
+  stationActiveIndex = clamped;
+  const activeOption = options[clamped];
+  els.stationInput.setAttribute("aria-activedescendant", activeOption.id);
+  activeOption.scrollIntoView({ block: "nearest" });
+}
+
+function stationLabel(station) {
+  return station.name === station.id ? station.id : `${station.name} (${station.id})`;
+}
+
+function setStationInput(station) {
+  const label = station ? stationLabel(station) : "";
+  els.stationInput.value = label;
+  els.stationInput.title = label;
+}
+
+function stationMeta(station) {
+  const parts = [station.id];
+  if (station.country) parts.push(station.country);
+  if (Number.isFinite(station.lat) && Number.isFinite(station.lon)) {
+    parts.push(formatCoordinates(station.lat, station.lon));
+  }
+  return parts.join(" · ");
+}
+
+function chooseStation(station) {
+  closeStationList();
+  selectedStation = station;
+  setStationInput(station);
+  updateStationSummary(station);
+
+  if (station.id === activeStationId) return;
+  loadStation(station);
+}
+
+function updateStationSummary(station) {
+  const parts = [station.name, station.id];
+  const country = station.country;
+  if (country) parts.push(country);
+  if (Number.isFinite(station.lat) && Number.isFinite(station.lon)) {
+    parts.push(formatCoordinates(station.lat, station.lon));
+  }
+  if (Number.isFinite(station.elev)) parts.push(`${Math.round(station.elev)} m`);
+  els.stationSummary.textContent = parts.join(" · ");
+}
+
+function formatCoordinates(lat, lon) {
+  const ns = lat >= 0 ? "N" : "S";
+  const ew = lon >= 0 ? "E" : "W";
+  return `${Math.abs(lat).toFixed(2)}° ${ns}, ${Math.abs(lon).toFixed(2)}° ${ew}`;
+}
+
+// ---------------------------------------------------------------------------
+// Station data loading: one attempt per selection, cached in memory
+// ---------------------------------------------------------------------------
+
+async function loadStation(station) {
+  const token = ++loadToken;
+
+  if (loadController) {
+    loadController.abort();
+    loadController = null;
+  }
+
+  const cached = stationCache.get(station.id);
+  if (cached) {
+    applyStationData(cached, station);
+    return;
+  }
+
+  const controller = new AbortController();
+  loadController = controller;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, LOAD_TIMEOUT_MS);
+
+  showOverlay(`Loading daily normals for ${station.name}…`);
+  els.select.disabled = true;
+  els.badge.hidden = true;
+
+  try {
+    const url = `${REMOTE_BASE}${encodeURIComponent(station.id)}.csv`;
+
+    const response = await fetch(url, { signal: controller.signal });
+    if (token !== loadToken) return;
+
+    if (!response.ok) {
+      if (response.status === 404) {
+        throw new StationLoadError(
+          `No 1991–2020 daily normals are available for ${station.name} (${station.id}). Choose another station.`
+        );
+      }
+      throw new StationLoadError(
+        `NCEI returned HTTP ${response.status} for ${station.name}. Choose another station.`
+      );
+    }
+
+    const text = await response.text();
+    if (token !== loadToken) return;
+
+    const parsed = parseCsv(text);
+    if (!variableTypes.some((type) => parsed.header.includes(type.id))) {
+      throw new StationLoadError(
+        `The file for ${station.name} is not in the expected daily-normals format.`
+      );
+    }
+
+    const data = buildStationData(parsed);
+    if (!data || !data.variables.some((variable) => variable.hasData)) {
+      throw new StationLoadError(`No usable daily normals were found for ${station.name}.`);
+    }
+
+    stationCache.set(station.id, data);
+    applyStationData(data, station);
+  } catch (error) {
+    if (token !== loadToken) return;
+
+    let message;
+    if (timedOut) {
+      message = `NCEI did not respond within 30 seconds for ${station.name}. Choose a station to try again.`;
+    } else if (error.name === "AbortError") {
+      return;
+    } else if (error instanceof StationLoadError) {
+      message = error.message;
+    } else {
+      message = `Could not download daily normals for ${station.name}. Check your connection and choose a station to try again.`;
+      console.error(error);
+    }
+
+    showOverlay(message, true);
+    els.select.disabled = true;
+    els.badge.hidden = true;
+    activeStationId = null;
+  } finally {
+    clearTimeout(timer);
+    if (loadController === controller) loadController = null;
+  }
+}
+
+function applyStationData(data, station) {
+  const preferredVariable = currentVariable?.id;
+
+  labels = data.labels;
+  monthStarts = data.monthStarts;
+  monthIndexes = data.monthIndexes;
+  variables = data.variables;
+
+  selectedStation = station;
+  activeStationId = station.id;
+
+  chart.data.labels = labels;
+  chart.data.datasets[0].data = [];
+  chart.resetZoom();
+
+  rebuildVariableSelect(preferredVariable);
+
+  setStationInput(station);
+  updateStationSummary(station);
+  els.select.disabled = false;
+  els.reset.disabled = false;
+  document.title = `${station.name} · Climate Normals`;
+  hideOverlay();
+
+  chart.update();
+}
+
+// ---------------------------------------------------------------------------
+// Chart and variable menu
+// ---------------------------------------------------------------------------
+
+function populateSelect() {
+  const fragment = document.createDocumentFragment();
+
+  for (const category of CATEGORY_ORDER) {
+    const items = variables.filter((variable) => variable.category === category);
+    if (items.length === 0) continue;
+
+    const group = document.createElement("optgroup");
+    group.label = category;
+
+    for (const variable of items) {
+      const option = document.createElement("option");
+      option.value = variable.id;
+      option.textContent = variable.hasData ? variable.name : `${variable.name} — no data`;
+      option.disabled = !variable.hasData;
+      group.appendChild(option);
+    }
+
+    fragment.appendChild(group);
+  }
+
+  els.select.appendChild(fragment);
+}
+
+function rebuildVariableSelect(preferredId) {
+  els.select.innerHTML = "";
+  populateSelect();
+
+  const next =
+    variables.find((variable) => variable.id === preferredId && variable.hasData) ||
+    variables.find((variable) => variable.id === DEFAULT_VARIABLE && variable.hasData) ||
+    variables.find((variable) => variable.hasData);
+
+  if (!next) throw new StationLoadError("No usable daily normals were found for this station.");
+
+  els.select.value = next.id;
+  selectVariable(next.id);
+}
+
+function createChart() {
+  Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+  Chart.defaults.color = "#475569";
+
+  chart = new Chart(els.canvas, {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        {
+          label: "",
+          data: [],
+          borderColor: "#2563eb",
+          backgroundColor: "rgba(37, 99, 235, 0.08)",
+          borderWidth: 2,
+          fill: true,
+          tension: 0.25,
+          pointRadius: 0,
+          pointHoverRadius: 5,
+          pointHoverBackgroundColor: "#2563eb",
+          pointHoverBorderColor: "#ffffff",
+          pointHoverBorderWidth: 2,
+          spanGaps: false,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: { duration: 250 },
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            label(context) {
+              if (context.parsed.y == null) return "No data";
+              const value = context.parsed.y.toFixed(currentVariable.precision);
+              return `${value} ${currentVariable.unit}`;
+            },
+          },
+        },
+        zoom: {
+          limits: { x: { minRange: 10 } },
+          zoom: {
+            wheel: { enabled: true, speed: 0.08 },
+            pinch: { enabled: true },
+            drag: {
+              enabled: true,
+              backgroundColor: "rgba(37, 99, 235, 0.12)",
+              borderColor: "rgba(37, 99, 235, 0.5)",
+            },
+          },
+          pan: { enabled: true, mode: "x", modifierKey: "shift" },
+        },
+      },
+      scales: {
+        x: {
+          grid: {
+            display: true,
+            drawTicks: false,
+            color(context) {
+              const index = context.tick?.value ?? context.index;
+              return monthStarts[index] ? "#e2e8f0" : "transparent";
+            },
+          },
+          border: { color: "#e2e8f0" },
+          ticks: {
+            autoSkip: false,
+            maxRotation: 0,
+            callback(value, index) {
+              return monthStarts[index] ? MONTHS[monthIndexes[index]] : "";
+            },
+          },
+        },
+        y: {
+          beginAtZero: false,
+          grid: { color: "#eef2f7" },
+          border: { display: false },
+          title: { display: true, text: "" },
+        },
+      },
+    },
+  });
+}
+
+function selectVariable(id) {
+  const variable = variables.find((item) => item.id === id);
+  if (!variable || !variable.hasData) return;
+
+  currentVariable = variable;
+  const dataset = chart.data.datasets[0];
+  dataset.data = variable.values;
+  dataset.label = variable.name;
+
+  chart.options.scales.y.title.text = variable.unit;
+  chart.options.scales.y.beginAtZero = variable.unit !== "°F";
+  chart.update();
+
+  els.title.textContent = variable.name;
+  els.subtitle.textContent = `${variable.unit} · daily value · 1991–2020 normal`;
+  els.badge.hidden = variable.missingCount === 0;
+  els.badge.textContent = `${variable.missingCount} of ${variable.total} days unavailable`;
+  els.canvas.setAttribute("aria-label", `${variable.name}, daily line chart for 1991–2020`);
+}
+
+function showOverlay(message, fatal = false) {
+  els.overlay.textContent = message;
+  els.overlay.classList.toggle("is-fatal", fatal);
+  els.overlay.hidden = false;
+}
+
+function hideOverlay() {
+  els.overlay.hidden = true;
+}
