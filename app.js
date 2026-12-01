@@ -2,6 +2,21 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const CATEGORY_ORDER = ["Temperature", "Degree days", "Precipitation", "Snowfall", "Snow depth", "Other"];
 const DEFAULT_VARIABLE = "DLY-TAVG-NORMAL";
 
+// Third character of a GHCN station ID: network code (see GHCND documentation).
+const NETWORK_LABELS = {
+  0: "Unspecified",
+  1: "CoCoRaHS",
+  C: "U.S. Cooperative",
+  E: "ECA&D",
+  M: "WMO",
+  N: "National met/hydro center",
+  P: "Pre-CoOp",
+  R: "RAWS",
+  S: "SNOTEL",
+  W: "WBAN",
+};
+const NETWORK_ORDER = ["W", "1", "N", "C", "M", "S", "R", "E", "P", "0"];
+
 const DEFAULT_STATION_ID = "USW00013743";
 const STATION_LIST_FILE = "metadata/normals-stations.json";
 const REMOTE_BASE = "https://www.ncei.noaa.gov/data/normals-daily/1991-2020/access/";
@@ -14,6 +29,12 @@ const els = {
   stationSummary: document.getElementById("station-summary"),
   select: document.getElementById("variable"),
   reset: document.getElementById("reset-zoom"),
+  toggleMap: document.getElementById("toggle-map"),
+  closeMap: document.getElementById("close-map"),
+  mapPanel: document.getElementById("station-map-panel"),
+  mapCanvas: document.getElementById("station-map"),
+  mapLegend: document.getElementById("map-legend"),
+  mapStationCount: document.getElementById("map-station-count"),
   canvas: document.getElementById("chart"),
   title: document.getElementById("chart-title"),
   subtitle: document.getElementById("chart-subtitle"),
@@ -39,6 +60,14 @@ let activeStationId = null;
 let stationCache = new Map();
 let loadToken = 0;
 let loadController = null;
+
+let map = null;
+let clusterGroup = null;
+let markerById = new Map();
+let dotIcons = new Map();
+let selectedDotIcons = new Map();
+let selectedMarker = null;
+let mapFailed = false;
 
 class StationLoadError extends Error {}
 
@@ -68,6 +97,7 @@ async function init() {
     createChart();
     wireUi();
     els.stationInput.disabled = false;
+    els.toggleMap.disabled = false;
 
     await loadStation(station);
   } catch (error) {
@@ -84,6 +114,7 @@ function wireUi() {
   els.reset.addEventListener("click", () => chart.resetZoom());
   els.canvas.addEventListener("dblclick", () => chart.resetZoom());
   wireStationPicker();
+  wireStationMap();
 }
 
 async function fetchJson(url) {
@@ -227,6 +258,7 @@ function normalizeStations(entries) {
     const lat = entry.lat == null || entry.lat === "" ? null : Number(entry.lat);
     const lon = entry.lon == null || entry.lon === "" ? null : Number(entry.lon);
     const elev = entry.elev == null || entry.elev === "" ? null : Number(entry.elev);
+    const network = (entry.id || "").charAt(2).toUpperCase() || "0";
 
     return {
       id: entry.id,
@@ -235,6 +267,7 @@ function normalizeStations(entries) {
       lon: Number.isFinite(lon) ? lon : null,
       elev: Number.isFinite(elev) ? elev : null,
       country,
+      network,
       idLower: entry.id.toLowerCase(),
       nameLower: name.toLowerCase(),
       searchText: `${name} ${entry.id} ${country}`.toLowerCase(),
@@ -459,6 +492,7 @@ function chooseStation(station) {
   selectedStation = station;
   setStationInput(station);
   updateStationSummary(station);
+  syncMapSelection(station);
 
   if (station.id === activeStationId) return;
   loadStation(station);
@@ -479,6 +513,230 @@ function formatCoordinates(lat, lon) {
   const ns = lat >= 0 ? "N" : "S";
   const ew = lon >= 0 ? "E" : "W";
   return `${Math.abs(lat).toFixed(2)}° ${ns}, ${Math.abs(lon).toFixed(2)}° ${ew}`;
+}
+
+// ---------------------------------------------------------------------------
+// Optional station map: Leaflet + OpenStreetMap, created on first open
+// ---------------------------------------------------------------------------
+
+function wireStationMap() {
+  els.toggleMap.addEventListener("click", () => {
+    if (els.mapPanel.hidden) openStationMap();
+    else closeStationMap();
+  });
+
+  els.closeMap.addEventListener("click", () => closeStationMap(true));
+
+  els.mapPanel.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    closeStationMap(true);
+  });
+}
+
+function openStationMap() {
+  els.mapPanel.hidden = false;
+  els.toggleMap.setAttribute("aria-expanded", "true");
+  els.toggleMap.classList.add("is-active");
+  ensureMap();
+
+  // The container had no size while hidden; remeasure now that it is visible.
+  requestAnimationFrame(() => {
+    if (map) map.invalidateSize();
+  });
+}
+
+function closeStationMap(returnFocus = false) {
+  els.mapPanel.hidden = true;
+  els.toggleMap.setAttribute("aria-expanded", "false");
+  els.toggleMap.classList.remove("is-active");
+  if (returnFocus) els.toggleMap.focus();
+}
+
+function ensureMap() {
+  if (map || mapFailed) return;
+
+  if (!window.L || typeof window.L.markerClusterGroup !== "function") {
+    mapFailed = true;
+    showMapError("The map library could not be loaded. Use station search instead.");
+    return;
+  }
+
+  try {
+    map = window.L.map(els.mapCanvas, {
+      worldCopyJump: true,
+      minZoom: 2,
+    }).setView([39.5, -98.35], 4);
+
+    window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 18,
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    }).addTo(map);
+
+    clusterGroup = window.L.markerClusterGroup({
+      chunkedLoading: true,
+      maxClusterRadius: 60,
+      disableClusteringAtZoom: 9,
+    });
+
+    const markers = [];
+    for (const station of stations) {
+      if (!Number.isFinite(station.lat) || !Number.isFinite(station.lon)) continue;
+
+      const marker = window.L.marker([station.lat, station.lon], {
+        icon: getDotIcon(station.network, false),
+        title: stationLabel(station),
+        riseOnHover: true,
+      });
+      marker.stationNetwork = station.network;
+      marker.bindPopup(() => buildStationPopup(station), { maxWidth: 300, minWidth: 200 });
+      markerById.set(station.id, marker);
+      markers.push(marker);
+    }
+
+    clusterGroup.addLayers(markers);
+    map.addLayer(clusterGroup);
+
+    els.mapStationCount.textContent =
+      markers.length === stations.length
+        ? `${markers.length.toLocaleString()} stations mapped.`
+        : `${markers.length.toLocaleString()} of ${stations.length.toLocaleString()} stations mapped (the rest have no coordinates).`;
+
+    renderNetworkLegend();
+    syncMapSelection(selectedStation);
+  } catch (error) {
+    console.error(error);
+    mapFailed = true;
+    showMapError("The map could not be initialised. Use station search instead.");
+  }
+}
+
+function buildStationPopup(station) {
+  const root = document.createElement("div");
+  root.className = "station-popup";
+
+  const name = document.createElement("strong");
+  name.className = "station-popup-name";
+  name.textContent = station.name;
+
+  const meta = document.createElement("span");
+  meta.className = "station-popup-meta";
+  meta.textContent = stationMeta(station);
+
+  const network = document.createElement("span");
+  network.className = "station-popup-meta";
+  network.textContent = `Network ${station.network} · ${NETWORK_LABELS[station.network] || "Other"}`;
+
+  root.append(name, meta, network);
+
+  if (Number.isFinite(station.elev)) {
+    const elevation = document.createElement("span");
+    elevation.className = "station-popup-meta";
+    elevation.textContent = `${Math.round(station.elev)} m elevation`;
+    root.append(elevation);
+  }
+
+  const action = document.createElement("button");
+  action.type = "button";
+  action.className = "popup-action";
+
+  if (station.id === activeStationId) {
+    action.textContent = "Current station";
+    action.disabled = true;
+  } else {
+    action.textContent = "View normals";
+    action.addEventListener("click", () => {
+      map.closePopup();
+      chooseStation(station);
+    });
+  }
+
+  root.append(action);
+  return root;
+}
+
+function networkClass(code) {
+  return NETWORK_LABELS[code] ? `net-${code.toLowerCase()}` : "net-other";
+}
+
+function getDotIcon(network, selected) {
+  const cache = selected ? selectedDotIcons : dotIcons;
+  const cached = cache.get(network);
+  if (cached) return cached;
+
+  const size = selected ? 16 : 9;
+  const icon = window.L.divIcon({
+    className: `map-dot ${networkClass(network)}${selected ? " is-selected" : ""}`,
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size / 2],
+  });
+
+  cache.set(network, icon);
+  return icon;
+}
+
+function renderNetworkLegend() {
+  const counts = new Map();
+
+  for (const station of stations) {
+    if (!Number.isFinite(station.lat) || !Number.isFinite(station.lon)) continue;
+    counts.set(station.network, (counts.get(station.network) || 0) + 1);
+  }
+
+  const codes = [...counts.keys()].sort((a, b) => {
+    const aIndex = NETWORK_ORDER.indexOf(a);
+    const bIndex = NETWORK_ORDER.indexOf(b);
+    return (
+      (aIndex === -1 ? NETWORK_ORDER.length : aIndex) -
+      (bIndex === -1 ? NETWORK_ORDER.length : bIndex)
+    );
+  });
+
+  els.mapLegend.innerHTML = "";
+  const fragment = document.createDocumentFragment();
+
+  for (const code of codes) {
+    const item = document.createElement("li");
+
+    const swatch = document.createElement("span");
+    swatch.className = `swatch ${networkClass(code)}`;
+    swatch.setAttribute("aria-hidden", "true");
+
+    const label = document.createElement("span");
+    label.textContent = `${NETWORK_LABELS[code] || "Other"} (${counts.get(code).toLocaleString()})`;
+
+    item.append(swatch, label);
+    fragment.append(item);
+  }
+
+  els.mapLegend.append(fragment);
+  els.mapLegend.hidden = false;
+}
+
+function syncMapSelection(station) {
+  if (!map) return;
+
+  if (selectedMarker) {
+    selectedMarker.setIcon(getDotIcon(selectedMarker.stationNetwork, false));
+    selectedMarker.setZIndexOffset(0);
+    selectedMarker = null;
+  }
+
+  if (!station) return;
+
+  const marker = markerById.get(station.id);
+  if (!marker) return;
+
+  marker.setIcon(getDotIcon(marker.stationNetwork, true));
+  marker.setZIndexOffset(1000);
+  selectedMarker = marker;
+}
+
+function showMapError(message) {
+  els.mapCanvas.hidden = true;
+  els.mapStationCount.textContent = message;
+  els.mapStationCount.classList.add("is-error");
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +847,7 @@ function applyStationData(data, station) {
 
   setStationInput(station);
   updateStationSummary(station);
+  syncMapSelection(station);
   els.select.disabled = false;
   els.reset.disabled = false;
   document.title = `${station.name} · Climate Normals`;

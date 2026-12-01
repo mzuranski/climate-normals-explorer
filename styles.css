@@ -7,6 +7,17 @@
   --text-muted: #64748b;
   --accent: #2563eb;
   --accent-soft: #eff4ff;
+  --net-w: #16a34a;
+  --net-1: #6b7280;
+  --net-n: #2563eb;
+  --net-c: #b45309;
+  --net-e: #db2777;
+  --net-m: #0891b2;
+  --net-p: #854d0e;
+  --net-r: #dc2626;
+  --net-s: #0d9488;
+  --net-0: #475569;
+  --net-other: #94a3b8;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
 
@@ -201,6 +212,189 @@ button:not(:disabled):hover {
   line-height: 1.4;
 }
 
+#toggle-map.is-active {
+  background: var(--accent-soft);
+  border-color: #bfd3ff;
+  color: var(--accent);
+}
+
+/* ---------------------------------------------------------------------------
+   Map picker
+   --------------------------------------------------------------------------- */
+
+.map-panel {
+  /* Contain Leaflet's internal panes/controls (z-index up to 1000) below the
+     topbar and the station dropdown. */
+  position: relative;
+  z-index: 1;
+  max-width: 1200px;
+  margin: 0 auto 20px;
+  padding: 18px 20px 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.04);
+}
+
+.map-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.map-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.map-hint {
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.map-hint .is-error {
+  color: #b91c1c;
+  font-weight: 600;
+}
+
+button.ghost {
+  flex: none;
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+button.ghost:not(:disabled):hover {
+  background: var(--accent-soft);
+  border-color: #bfd3ff;
+  color: var(--accent);
+}
+
+.map-canvas {
+  height: clamp(320px, 55vh, 520px);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.leaflet-container {
+  font: inherit;
+  background: var(--bg);
+}
+
+.leaflet-popup-content {
+  font-family: inherit;
+}
+
+.map-dot {
+  border: 1.5px solid #ffffff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.45);
+  cursor: pointer;
+  transition: filter 120ms ease;
+}
+
+.map-dot:hover {
+  filter: brightness(1.15);
+}
+
+.map-dot.is-selected {
+  border-width: 2px;
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px rgba(249, 115, 22, 0.95);
+}
+
+/* Network colors — third character of the GHCN station ID. */
+.map-dot.net-w,
+.map-legend .swatch.net-w { background: var(--net-w); }
+
+.map-dot.net-1,
+.map-legend .swatch.net-1 { background: var(--net-1); }
+
+.map-dot.net-n,
+.map-legend .swatch.net-n { background: var(--net-n); }
+
+.map-dot.net-c,
+.map-legend .swatch.net-c { background: var(--net-c); }
+
+.map-dot.net-e,
+.map-legend .swatch.net-e { background: var(--net-e); }
+
+.map-dot.net-m,
+.map-legend .swatch.net-m { background: var(--net-m); }
+
+.map-dot.net-p,
+.map-legend .swatch.net-p { background: var(--net-p); }
+
+.map-dot.net-r,
+.map-legend .swatch.net-r { background: var(--net-r); }
+
+.map-dot.net-s,
+.map-legend .swatch.net-s { background: var(--net-s); }
+
+.map-dot.net-0,
+.map-legend .swatch.net-0 { background: var(--net-0); }
+
+.map-dot.net-other,
+.map-legend .swatch.net-other { background: var(--net-other); }
+
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.map-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.map-legend .swatch {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border: 1px solid #ffffff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.35);
+}
+
+.station-popup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 180px;
+}
+
+.station-popup-name {
+  font-size: 0.9rem;
+  line-height: 1.3;
+}
+
+.station-popup-meta {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.station-popup .popup-action {
+  align-self: flex-start;
+  margin-top: 8px;
+  padding: 6px 10px;
+  font-size: 0.8rem;
+}
+
 main {
   padding: 24px 28px 32px;
 }
@@ -300,6 +494,25 @@ main {
 
   main {
     padding: 16px;
+  }
+
+  .map-panel {
+    margin-bottom: 16px;
+    padding: 16px 16px 14px;
+  }
+
+  .map-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .map-head .ghost {
+    align-self: flex-start;
+  }
+
+  .map-canvas {
+    height: clamp(260px, 45vh, 380px);
   }
 
   .chart-card {

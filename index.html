@@ -5,6 +5,18 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Climate Normals Explorer · 1991–2020</title>
     <link rel="stylesheet" href="styles.css" />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
+    />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/leaflet.markercluster@1.5.3/dist/MarkerCluster.css"
+    />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css"
+    />
   </head>
   <body>
     <header class="topbar">
@@ -39,11 +51,30 @@
           <select id="variable" disabled></select>
         </div>
 
+        <button id="toggle-map" type="button" aria-expanded="false" aria-controls="station-map-panel" disabled>
+          Map
+        </button>
+
         <button id="reset-zoom" type="button" disabled>Reset zoom</button>
       </div>
     </header>
 
     <main>
+      <section id="station-map-panel" class="map-panel" aria-label="Station map" hidden>
+        <div class="map-head">
+          <div>
+            <h2>Pick a station on the map</h2>
+            <p class="map-hint">
+              Click a cluster to zoom in, then a marker for details.
+              <span id="map-station-count"></span>
+            </p>
+          </div>
+          <button id="close-map" type="button" class="ghost">Close map</button>
+        </div>
+        <div id="station-map" class="map-canvas"></div>
+        <ul id="map-legend" class="map-legend" aria-label="Station network colors" hidden></ul>
+      </section>
+
       <section class="chart-card">
         <div class="chart-head">
           <div>
@@ -67,6 +98,8 @@
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
     <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js" defer></script>
     <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/dist/chartjs-plugin-zoom.min.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js" defer></script>
     <script src="app.js" defer></script>
   </body>
 </html>
