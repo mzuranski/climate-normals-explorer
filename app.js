@@ -23,6 +23,19 @@ const REMOTE_BASE = "https://www.ncei.noaa.gov/data/normals-daily/1991-2020/acce
 const LOAD_TIMEOUT_MS = 30000;
 const MAX_STATION_RESULTS = 50;
 
+const PRIMARY_COLOR = "#2563eb";
+const COMPARISON_COLORS = [
+  "#dc2626",
+  "#15803d",
+  "#b45309",
+  "#7c3aed",
+  "#db2777",
+  "#0f766e",
+  "#ea580c",
+  "#4d7c0f",
+];
+const MAX_COMPARISONS = COMPARISON_COLORS.length;
+
 const els = {
   stationInput: document.getElementById("station-search"),
   stationList: document.getElementById("station-listbox"),
@@ -40,6 +53,10 @@ const els = {
   subtitle: document.getElementById("chart-subtitle"),
   badge: document.getElementById("data-status"),
   overlay: document.getElementById("empty-state"),
+  comparisonBar: document.getElementById("comparison-bar"),
+  comparisonLegend: document.getElementById("comparison-legend"),
+  clearComparisons: document.getElementById("clear-comparisons"),
+  comparisonStatus: document.getElementById("comparison-status"),
 };
 
 let chart = null;
@@ -58,6 +75,7 @@ let stationQuery = "";
 let selectedStation = null;
 let activeStationId = null;
 let stationCache = new Map();
+let comparisons = [];
 let loadToken = 0;
 let loadController = null;
 
@@ -113,6 +131,7 @@ function wireUi() {
   els.select.addEventListener("change", () => selectVariable(els.select.value));
   els.reset.addEventListener("click", () => chart.resetZoom());
   els.canvas.addEventListener("dblclick", () => chart.resetZoom());
+  els.clearComparisons.addEventListener("click", () => clearComparisons());
   wireStationPicker();
   wireStationMap();
 }
@@ -306,7 +325,14 @@ function wireStationPicker() {
       if (!els.stationList.hidden && stationActiveIndex >= 0) {
         event.preventDefault();
         const station = stationResults[stationActiveIndex];
-        if (station) chooseStation(station);
+        if (!station) return;
+
+        if (event.shiftKey) {
+          if (comparisonFor(station.id)) removeComparison(station.id);
+          else addComparison(station);
+        } else {
+          chooseStation(station);
+        }
       }
     } else if (event.key === "Escape") {
       closeStationList();
@@ -325,6 +351,15 @@ function wireStationPicker() {
   els.stationList.addEventListener("mousedown", (event) => event.preventDefault());
 
   els.stationList.addEventListener("click", (event) => {
+    const compare = event.target.closest(".station-compare");
+    if (compare) {
+      const station = stationResults[Number(compare.dataset.index)];
+      if (!station) return;
+      if (comparisonFor(station.id)) removeComparison(station.id);
+      else addComparison(station);
+      return;
+    }
+
     const option = event.target.closest(".station-option");
     if (!option) return;
     const station = stationResults[Number(option.dataset.index)];
@@ -369,7 +404,11 @@ function renderStationList() {
   const fragment = document.createDocumentFragment();
 
   stationResults.forEach((station, index) => {
-    const option = document.createElement("li");
+    const row = document.createElement("li");
+    row.className = "station-row";
+    row.setAttribute("role", "presentation");
+
+    const option = document.createElement("div");
     option.id = `station-option-${index}`;
     option.className = "station-option";
     option.setAttribute("role", "option");
@@ -385,7 +424,16 @@ function renderStationList() {
     meta.textContent = stationMeta(station);
 
     option.append(name, meta);
-    fragment.append(option);
+
+    const compare = document.createElement("button");
+    compare.type = "button";
+    compare.className = "station-compare";
+    compare.dataset.index = String(index);
+    compare.tabIndex = -1;
+    applyCompareButtonState(compare, station);
+
+    row.append(option, compare);
+    fragment.append(row);
   });
 
   els.stationList.append(fragment);
@@ -460,6 +508,7 @@ function setActiveStation(index) {
     const active = optionIndex === clamped;
     option.classList.toggle("is-active", active);
     option.setAttribute("aria-selected", active ? "true" : "false");
+    option.closest(".station-row")?.classList.toggle("is-active", active);
   });
 
   stationActiveIndex = clamped;
@@ -637,11 +686,14 @@ function buildStationPopup(station) {
     root.append(elevation);
   }
 
+  const actions = document.createElement("div");
+  actions.className = "station-popup-actions";
+
   const action = document.createElement("button");
   action.type = "button";
   action.className = "popup-action";
 
-  if (station.id === activeStationId) {
+  if (isPrimaryStation(station)) {
     action.textContent = "Current station";
     action.disabled = true;
   } else {
@@ -652,7 +704,35 @@ function buildStationPopup(station) {
     });
   }
 
-  root.append(action);
+  actions.append(action);
+
+  if (!isPrimaryStation(station)) {
+    const compare = document.createElement("button");
+    compare.type = "button";
+    compare.className = "popup-action";
+
+    if (comparisonFor(station.id)) {
+      compare.textContent = "Remove comparison";
+      compare.addEventListener("click", () => {
+        map.closePopup();
+        removeComparison(station.id);
+      });
+    } else if (comparisons.length >= MAX_COMPARISONS) {
+      compare.textContent = "Compare";
+      compare.disabled = true;
+      compare.title = `Up to ${MAX_COMPARISONS} stations can be compared at once.`;
+    } else {
+      compare.textContent = "Compare";
+      compare.addEventListener("click", () => {
+        map.closePopup();
+        addComparison(station);
+      });
+    }
+
+    actions.append(compare);
+  }
+
+  root.append(actions);
   return root;
 }
 
@@ -743,6 +823,42 @@ function showMapError(message) {
 // Station data loading: one attempt per selection, cached in memory
 // ---------------------------------------------------------------------------
 
+async function fetchStationData(station, signal) {
+  const cached = stationCache.get(station.id);
+  if (cached) return cached;
+
+  const url = `${REMOTE_BASE}${encodeURIComponent(station.id)}.csv`;
+  const response = await fetch(url, { signal });
+
+  if (!response.ok) {
+    if (response.status === 404) {
+      throw new StationLoadError(
+        `No 1991–2020 daily normals are available for ${station.name} (${station.id}). Choose another station.`
+      );
+    }
+    throw new StationLoadError(
+      `NCEI returned HTTP ${response.status} for ${station.name}. Choose another station.`
+    );
+  }
+
+  const text = await response.text();
+  const parsed = parseCsv(text);
+
+  if (!variableTypes.some((type) => parsed.header.includes(type.id))) {
+    throw new StationLoadError(
+      `The file for ${station.name} is not in the expected daily-normals format.`
+    );
+  }
+
+  const data = buildStationData(parsed);
+  if (!data || !data.variables.some((variable) => variable.hasData)) {
+    throw new StationLoadError(`No usable daily normals were found for ${station.name}.`);
+  }
+
+  stationCache.set(station.id, data);
+  return data;
+}
+
 async function loadStation(station) {
   const token = ++loadToken;
 
@@ -770,38 +886,8 @@ async function loadStation(station) {
   els.badge.hidden = true;
 
   try {
-    const url = `${REMOTE_BASE}${encodeURIComponent(station.id)}.csv`;
-
-    const response = await fetch(url, { signal: controller.signal });
+    const data = await fetchStationData(station, controller.signal);
     if (token !== loadToken) return;
-
-    if (!response.ok) {
-      if (response.status === 404) {
-        throw new StationLoadError(
-          `No 1991–2020 daily normals are available for ${station.name} (${station.id}). Choose another station.`
-        );
-      }
-      throw new StationLoadError(
-        `NCEI returned HTTP ${response.status} for ${station.name}. Choose another station.`
-      );
-    }
-
-    const text = await response.text();
-    if (token !== loadToken) return;
-
-    const parsed = parseCsv(text);
-    if (!variableTypes.some((type) => parsed.header.includes(type.id))) {
-      throw new StationLoadError(
-        `The file for ${station.name} is not in the expected daily-normals format.`
-      );
-    }
-
-    const data = buildStationData(parsed);
-    if (!data || !data.variables.some((variable) => variable.hasData)) {
-      throw new StationLoadError(`No usable daily normals were found for ${station.name}.`);
-    }
-
-    stationCache.set(station.id, data);
     applyStationData(data, station);
   } catch (error) {
     if (token !== loadToken) return;
@@ -839,8 +925,14 @@ function applyStationData(data, station) {
   selectedStation = station;
   activeStationId = station.id;
 
+  for (const entry of comparisons) {
+    if (entry.station.id !== station.id) continue;
+    if (entry.controller) entry.controller.abort();
+    if (entry.timer) clearTimeout(entry.timer);
+  }
+  comparisons = comparisons.filter((entry) => entry.station.id !== station.id);
+
   chart.data.labels = labels;
-  chart.data.datasets[0].data = [];
   chart.resetZoom();
 
   rebuildVariableSelect(preferredVariable);
@@ -853,6 +945,7 @@ function applyStationData(data, station) {
   document.title = `${station.name} · Climate Normals`;
   hideOverlay();
 
+  updateStationCompareButtons();
   chart.update();
 }
 
@@ -907,23 +1000,7 @@ function createChart() {
     type: "line",
     data: {
       labels,
-      datasets: [
-        {
-          label: "",
-          data: [],
-          borderColor: "#2563eb",
-          backgroundColor: "rgba(37, 99, 235, 0.08)",
-          borderWidth: 2,
-          fill: true,
-          tension: 0.25,
-          pointRadius: 0,
-          pointHoverRadius: 5,
-          pointHoverBackgroundColor: "#2563eb",
-          pointHoverBorderColor: "#ffffff",
-          pointHoverBorderWidth: 2,
-          spanGaps: false,
-        },
-      ],
+      datasets: [],
     },
     options: {
       responsive: true,
@@ -935,9 +1012,10 @@ function createChart() {
         tooltip: {
           callbacks: {
             label(context) {
-              if (context.parsed.y == null) return "No data";
-              const value = context.parsed.y.toFixed(currentVariable.precision);
-              return `${value} ${currentVariable.unit}`;
+              const station = context.dataset.stationName || context.dataset.label || "Station";
+              if (context.parsed.y == null) return `${station}: no data`;
+              const value = context.parsed.y.toFixed(currentVariable?.precision ?? 1);
+              return `${station}: ${value} ${currentVariable?.unit ?? ""}`.trim();
             },
           },
         },
@@ -990,19 +1068,386 @@ function selectVariable(id) {
   if (!variable || !variable.hasData) return;
 
   currentVariable = variable;
-  const dataset = chart.data.datasets[0];
-  dataset.data = variable.values;
-  dataset.label = variable.name;
 
   chart.options.scales.y.title.text = variable.unit;
   chart.options.scales.y.beginAtZero = variable.unit !== "°F";
+  rebuildChartDatasets();
   chart.update();
 
   els.title.textContent = variable.name;
-  els.subtitle.textContent = `${variable.unit} · daily value · 1991–2020 normal`;
   els.badge.hidden = variable.missingCount === 0;
   els.badge.textContent = `${variable.missingCount} of ${variable.total} days unavailable`;
-  els.canvas.setAttribute("aria-label", `${variable.name}, daily line chart for 1991–2020`);
+}
+
+// ---------------------------------------------------------------------------
+// Station comparison: extra datasets that follow the selected variable
+// ---------------------------------------------------------------------------
+
+function isPrimaryStation(station) {
+  return Boolean(station) && (station.id === activeStationId || station.id === selectedStation?.id);
+}
+
+function comparisonFor(stationId) {
+  return comparisons.find((entry) => entry.station.id === stationId) || null;
+}
+
+function nextComparisonColor() {
+  const used = new Set(comparisons.map((entry) => entry.color));
+  return COMPARISON_COLORS.find((color) => !used.has(color)) || null;
+}
+
+function announceComparison(message) {
+  if (!els.comparisonStatus) return;
+  els.comparisonStatus.textContent = "";
+  window.setTimeout(() => {
+    els.comparisonStatus.textContent = message;
+  }, 30);
+}
+
+function applyCompareButtonState(button, station) {
+  const compared = comparisonFor(station.id);
+  const primary = isPrimaryStation(station);
+
+  button.classList.toggle("is-comparing", Boolean(compared));
+  button.disabled = false;
+  button.removeAttribute("title");
+
+  if (primary) {
+    button.textContent = "Current";
+    button.disabled = true;
+    button.title = "This is the primary station.";
+    button.setAttribute("aria-label", `${station.name} is the primary station`);
+  } else if (compared) {
+    button.textContent = "Remove";
+    button.title = `Remove ${station.name} from the comparison.`;
+    button.setAttribute("aria-label", `Remove ${station.name} from the comparison`);
+  } else if (comparisons.length >= MAX_COMPARISONS) {
+    button.textContent = "Compare";
+    button.disabled = true;
+    button.title = `Up to ${MAX_COMPARISONS} stations can be compared at once.`;
+    button.setAttribute("aria-label", `Compare with ${station.name}, comparison limit reached`);
+  } else {
+    button.textContent = "Compare";
+    button.title = "Compare with the current station (Shift+Enter).";
+    button.setAttribute("aria-label", `Compare with ${station.name}`);
+  }
+}
+
+function updateStationCompareButtons() {
+  if (els.stationList.hidden) return;
+
+  for (const button of els.stationList.querySelectorAll(".station-compare")) {
+    const station = stationResults[Number(button.dataset.index)];
+    if (station) applyCompareButtonState(button, station);
+  }
+}
+
+function refreshComparisonView() {
+  if (!chart) return;
+  rebuildChartDatasets();
+  chart.update();
+  updateStationCompareButtons();
+}
+
+function addComparison(station) {
+  if (!station) return;
+
+  if (isPrimaryStation(station)) {
+    announceComparison(`${station.name} is already the primary station.`);
+    return;
+  }
+  if (comparisonFor(station.id)) {
+    announceComparison(`${station.name} is already being compared.`);
+    return;
+  }
+  if (comparisons.length >= MAX_COMPARISONS) {
+    announceComparison(`You can compare up to ${MAX_COMPARISONS} stations at once.`);
+    return;
+  }
+
+  const color = nextComparisonColor();
+  if (!color) return;
+
+  const cached = stationCache.get(station.id);
+  const entry = {
+    station,
+    data: cached || null,
+    status: cached ? "ready" : "loading",
+    error: "",
+    color,
+    controller: null,
+    timer: null,
+  };
+
+  comparisons.push(entry);
+  refreshComparisonView();
+  announceComparison(`Added ${station.name} to the comparison.`);
+
+  if (!cached) loadComparisonData(entry);
+}
+
+async function loadComparisonData(entry) {
+  const controller = new AbortController();
+  entry.controller = controller;
+  let timedOut = false;
+
+  entry.timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, LOAD_TIMEOUT_MS);
+
+  try {
+    const data = await fetchStationData(entry.station, controller.signal);
+    if (!comparisons.includes(entry)) return;
+
+    entry.data = data;
+    entry.status = "ready";
+    entry.error = "";
+    refreshComparisonView();
+    announceComparison(`Loaded comparison data for ${entry.station.name}.`);
+  } catch (error) {
+    if (!comparisons.includes(entry)) return;
+
+    entry.status = "error";
+    entry.error = timedOut
+      ? "The request timed out."
+      : error instanceof StationLoadError
+        ? error.message
+        : "Could not download data.";
+
+    refreshComparisonView();
+    announceComparison(`Could not load comparison data for ${entry.station.name}.`);
+
+    if (!(error instanceof StationLoadError) && error.name !== "AbortError") {
+      console.error(error);
+    }
+  } finally {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+    if (entry.controller === controller) entry.controller = null;
+  }
+}
+
+function removeComparison(stationId) {
+  const index = comparisons.findIndex((entry) => entry.station.id === stationId);
+  if (index === -1) return;
+
+  const [entry] = comparisons.splice(index, 1);
+  if (entry.controller) entry.controller.abort();
+  if (entry.timer) clearTimeout(entry.timer);
+
+  refreshComparisonView();
+  announceComparison(`Removed ${entry.station.name} from the comparison.`);
+}
+
+function clearComparisons() {
+  if (comparisons.length === 0) return;
+
+  const count = comparisons.length;
+  for (const entry of comparisons) {
+    if (entry.controller) entry.controller.abort();
+    if (entry.timer) clearTimeout(entry.timer);
+  }
+
+  comparisons = [];
+  refreshComparisonView();
+  announceComparison(`Cleared ${count} comparison${count === 1 ? "" : "s"}.`);
+}
+
+function comparisonStatus(entry) {
+  if (entry.status === "loading") {
+    return { text: "Loading…", warning: false, title: "Comparison data is loading." };
+  }
+  if (entry.status === "error") {
+    return { text: "Unavailable", warning: true, title: entry.error || "Comparison data could not be loaded." };
+  }
+
+  const variable = currentVariable
+    ? entry.data?.variables.find((item) => item.id === currentVariable.id)
+    : null;
+
+  if (!variable || !variable.hasData) {
+    return {
+      text: "No data for this variable",
+      warning: true,
+      title: currentVariable
+        ? `This station has no data for ${currentVariable.name}.`
+        : "This station has no data for the selected variable.",
+    };
+  }
+
+  return { text: entry.station.id, warning: false, title: entry.station.name };
+}
+
+function buildLegendItem({ name, meta, title, color, comparison, warning = false, onRemove }) {
+  const item = document.createElement("li");
+  item.className = "comparison-item";
+
+  const swatch = document.createElement("span");
+  swatch.className = `line-swatch${comparison ? " is-comparison" : ""}`;
+  swatch.style.borderTopColor = color;
+  swatch.setAttribute("aria-hidden", "true");
+
+  const text = document.createElement("span");
+  text.className = "comparison-text";
+
+  const label = document.createElement("span");
+  label.className = "comparison-name";
+  label.textContent = name;
+  label.title = name;
+
+  const note = document.createElement("span");
+  note.className = `comparison-meta${warning ? " is-warning" : ""}`;
+  note.textContent = meta;
+  if (title) note.title = title;
+
+  text.append(label, note);
+  item.append(swatch, text);
+
+  if (onRemove) {
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "legend-remove";
+    remove.textContent = "×";
+    remove.title = `Remove ${name} from the comparison.`;
+    remove.setAttribute("aria-label", `Remove ${name} from the comparison`);
+    remove.addEventListener("click", onRemove);
+    item.append(remove);
+  }
+
+  return item;
+}
+
+function renderComparisonLegend() {
+  const active = comparisons.length > 0;
+  els.comparisonBar.hidden = !active;
+  els.comparisonLegend.innerHTML = "";
+
+  if (!active) return;
+
+  const fragment = document.createDocumentFragment();
+
+  if (selectedStation) {
+    fragment.append(
+      buildLegendItem({
+        name: selectedStation.name,
+        meta: "Primary station",
+        title: selectedStation.id,
+        color: PRIMARY_COLOR,
+        comparison: false,
+      })
+    );
+  }
+
+  for (const entry of comparisons) {
+    const status = comparisonStatus(entry);
+    fragment.append(
+      buildLegendItem({
+        name: entry.station.name,
+        meta: status.text,
+        title: status.title,
+        color: entry.color,
+        comparison: true,
+        warning: status.warning,
+        onRemove: () => removeComparison(entry.station.id),
+      })
+    );
+  }
+
+  els.comparisonLegend.append(fragment);
+}
+
+function updateChartSubtitle() {
+  if (!currentVariable) return;
+
+  const count = comparisons.length;
+  const suffix = count ? ` · comparing ${count} station${count === 1 ? "" : "s"}` : "";
+  els.subtitle.textContent = `${currentVariable.unit} · daily value · 1991–2020 normal${suffix}`;
+
+  const ariaSuffix = count
+    ? ` comparing ${count} station${count === 1 ? "" : "s"}`
+    : "";
+  els.canvas.setAttribute(
+    "aria-label",
+    `${currentVariable.name}, daily line chart for 1991–2020 normals${ariaSuffix}`
+  );
+}
+
+function comparisonValues(entry) {
+  if (!entry.data || !currentVariable) return null;
+
+  const variable = entry.data.variables.find((item) => item.id === currentVariable.id);
+  if (!variable || !variable.hasData) return null;
+
+  const byDate = new Map();
+  entry.data.labels.forEach((label, index) => {
+    byDate.set(label, variable.values[index]);
+  });
+
+  return labels.map((label) => (byDate.has(label) ? byDate.get(label) : null));
+}
+
+function buildPrimaryDataset() {
+  return {
+    label: selectedStation?.name || "",
+    stationName: selectedStation?.name || "",
+    stationId: selectedStation?.id || null,
+    isPrimary: true,
+    data: currentVariable?.values || [],
+    borderColor: PRIMARY_COLOR,
+    backgroundColor: "rgba(37, 99, 235, 0.08)",
+    borderWidth: 2,
+    fill: true,
+    tension: 0.25,
+    pointRadius: 0,
+    pointHoverRadius: 5,
+    pointHoverBackgroundColor: PRIMARY_COLOR,
+    pointHoverBorderColor: "#ffffff",
+    pointHoverBorderWidth: 2,
+    spanGaps: false,
+  };
+}
+
+function buildComparisonDataset(entry) {
+  const values = comparisonValues(entry);
+  const hasValues = Boolean(values && values.some((value) => value !== null));
+
+  return {
+    label: entry.station.name,
+    stationName: entry.station.name,
+    stationId: entry.station.id,
+    isPrimary: false,
+    data: values || [],
+    hidden: !hasValues,
+    borderColor: entry.color,
+    backgroundColor: "transparent",
+    borderWidth: 2,
+    borderDash: [6, 4],
+    fill: false,
+    tension: 0.25,
+    pointRadius: 0,
+    pointHoverRadius: 5,
+    pointHoverBackgroundColor: entry.color,
+    pointHoverBorderColor: "#ffffff",
+    pointHoverBorderWidth: 2,
+    spanGaps: false,
+  };
+}
+
+function rebuildChartDatasets() {
+  if (!chart) return;
+
+  const datasets = [];
+  if (currentVariable && selectedStation) datasets.push(buildPrimaryDataset());
+
+  for (const entry of comparisons) {
+    datasets.push(buildComparisonDataset(entry));
+  }
+
+  chart.data.datasets = datasets;
+  chart.data.labels = labels;
+  updateChartSubtitle();
+  renderComparisonLegend();
 }
 
 function showOverlay(message, fatal = false) {

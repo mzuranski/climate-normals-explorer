@@ -37,12 +37,16 @@
               aria-expanded="false"
               aria-haspopup="listbox"
               aria-controls="station-listbox"
+              aria-describedby="station-search-hint"
               autocomplete="off"
               spellcheck="false"
               placeholder="Search station name or ID…"
               disabled
             />
             <ul id="station-listbox" class="station-list" role="listbox" aria-label="Stations" hidden></ul>
+            <span id="station-search-hint" class="sr-only">
+              Use Shift+Enter on a highlighted result to compare it with the current station.
+            </span>
           </div>
         </div>
 
@@ -84,13 +88,25 @@
           <span id="data-status" class="badge" hidden></span>
         </div>
 
+        <div id="comparison-bar" class="comparison-bar" hidden>
+          <div class="comparison-legend-wrap">
+            <span class="comparison-label">Legend</span>
+            <ul id="comparison-legend" class="comparison-legend" aria-label="Chart station legend"></ul>
+          </div>
+          <button id="clear-comparisons" type="button" class="ghost comparison-clear">
+            Clear comparisons
+          </button>
+        </div>
+        <p id="comparison-status" class="sr-only" role="status" aria-live="polite"></p>
+
         <div class="chart-wrap">
           <canvas id="chart" role="img" aria-label="Daily climate normal line chart"></canvas>
           <div id="empty-state" class="empty-state" hidden></div>
         </div>
 
         <p class="hint">
-          Drag to zoom horizontally · Scroll to zoom · Shift-drag to pan · Double-click to reset
+          Drag to zoom horizontally · Scroll to zoom · Shift-drag to pan · Double-click to reset ·
+          Use Compare in a station popup or search result to overlay another station
         </p>
       </section>
     </main>
